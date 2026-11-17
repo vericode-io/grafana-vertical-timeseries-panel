@@ -5,6 +5,12 @@ import {
   formattedValueToString,
   GrafanaTheme2,
   colorManipulator,
+  DashboardCursorSync,
+  DataHoverClearEvent,
+  DataHoverEvent,
+  type AbsoluteTimeRange,
+  type EventBus,
+  type TimeRange,
 } from '@grafana/data';
 import {
   AxisPlacement,
@@ -130,10 +136,6 @@ class Node {
 }
 // --- Fim do Quadtree ---
 
-export function pointWithin(px: number, py: number, x: number, y: number, x2: number, y2: number): boolean {
-  return px >= x && px <= x2 && py >= y && py <= y2;
-}
-
 interface DrawBubblesOpts {
   // Callback para alimentar o Quadtree
   each: (u: uPlot, seriesIdx: number, dataIdx: number, lft: number, top: number, wid: number, hgt: number) => void;
@@ -147,6 +149,29 @@ interface DrawBubblesOpts {
  * PathBuilder customizado do uPlot (forkado do nativo).
  * Contém modificações para suportar a funcionalidade do nosso plugin.
  */
+/** Min selection height (px) to apply a time zoom — same idea as Grafana ZoomPlugin. */
+const MIN_TIME_ZOOM_DIST = 5;
+/** Hit box floor for drawn points (CSS px). */
+const HOVER_PROX_CSS = 48;
+
+/** Nearest index on the vertical time axis — same idea as Time series snapping on X. */
+function nearestTimeIdx(times: ArrayLike<number>, t: number): number {
+  let best = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < times.length; i++) {
+    const v = times[i];
+    if (v == null || Number.isNaN(v)) {
+      continue;
+    }
+    const d = Math.abs(v - t);
+    if (d < bestDist) {
+      bestDist = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
 function drawBubblesFactory(opts: DrawBubblesOpts, xySeries: XYSeries[]) {
   const drawBubbles: uPlot.Series.PathBuilder = (u: uPlot, seriesIdx: number, idx0: number, idx1: number) => {
     uPlot.orient(
@@ -227,15 +252,9 @@ function drawBubblesFactory(opts: DrawBubblesOpts, xySeries: XYSeries[]) {
               }
             }
             
-            opts.each(
-              u,
-              seriesIdx,
-              i,
-              cx - size / 2 - strokeWidthCanvas / 2, // lft
-              cy - size / 2 - strokeWidthCanvas / 2, // top
-              size + strokeWidthCanvas, // wid
-              size + strokeWidthCanvas // hgt
-            );
+            // Hit box mínimo generoso (não só o ponto desenhado) — tooltip mais sensível.
+            const hit = Math.max(size + strokeWidthCanvas, HOVER_PROX_CSS * pxRatio);
+            opts.each(u, seriesIdx, i, cx - hit / 2, cy - hit / 2, hit, hit);
           }
         }
 
@@ -260,19 +279,33 @@ function drawBubblesFactory(opts: DrawBubblesOpts, xySeries: XYSeries[]) {
   return drawBubbles;
 }
 
+/** Dashboard shared crosshair / tooltip (Graph tooltip). */
+export interface PrepConfigSync {
+  mode: DashboardCursorSync;
+  eventsScope: string;
+  eventBus: EventBus;
+}
+
 /**
  * Prepara a config do uPlot. Esta é a função "coração" do motor de renderização.
  * Ela é um "fork" do `scatter.ts` nativo, com modificações para
  * ligar-se aos componentes React (Tooltip, Legenda) e suportar
  * a configuração independente dos eixos X e Y.
  */
+
 export const prepConfig = (
   xySeries: XYSeries[],
   theme: GrafanaTheme2,
   // ADIÇÃO: Callback para passar a instância do uPlot para o React
   onChartInstance: (u: uPlot | null) => void,
   // ADIÇÃO: Callback para passar dados do tooltip para o React
-  onTooltip: (data: any | null) => void
+  onTooltip: (data: any | null) => void,
+  /** Dashboard time picker — locks the vertical time axis (same idea as native Time series). */
+  timeRange?: TimeRange,
+  /** Updates the dashboard time picker when the user drags on the time axis. */
+  onChangeTimeRange?: (range: AbsoluteTimeRange) => void,
+  /** Shared crosshair/tooltip do dashboard (como Time series). */
+  sync?: PrepConfigSync
 ) => {
   if (xySeries.length === 0) {
     return { builder: null, data: [] };
@@ -280,10 +313,69 @@ export const prepConfig = (
 
   // --- Variáveis de estado para o Quadtree/Tooltip ---
   let qt: Quadtree;
-  let hRect: Rect | null;
-  // MODIFICAÇÃO: Cache da posição do cursor para otimizar a busca no Quadtree
-  let lastCx = -1;
-  let lastCy = -1;
+  // Snap pelo tempo (Y), como o Time series no eixo X — tooltip em qualquer lugar da faixa.
+  let hoverIdxs: Array<number | null> = [];
+  let hoverActive = -1;
+  let lastCursorLeft = -1;
+  let lastCursorTop = -1;
+  // setCursor no init/resize cria fantasma — só arma com mousemove real (capture).
+  let pointerOverPlot = false;
+  // Shared tooltip: setCursor viaSync no boot abre caixa em todos os painéis — libera após settle.
+  let syncReady = false;
+  const syncMode = sync?.mode ?? DashboardCursorSync.Off;
+  const syncEnabled = syncMode !== DashboardCursorSync.Off;
+
+  // Time lives on the vertical scale (unit key, default 'y') — not uPlot's 'x'.
+  const timeField = xySeries.find((s) => s.y.field.type === FieldType.time)?.y.field;
+  const timeScaleKey = timeField ? (timeField.config.unit ?? 'y') : null;
+
+  type SeriesDataTuple = [number[], number[], number[], string[]];
+
+  const recomputeHover = (u: uPlot) => {
+    hoverIdxs = xySeries.map(() => null);
+    hoverActive = -1;
+    if (!timeScaleKey || u.cursor.left == null || u.cursor.top == null) {
+      return;
+    }
+    const t = u.posToVal(u.cursor.top, timeScaleKey);
+    const xCursor = u.posToVal(u.cursor.left, 'x');
+    if (!Number.isFinite(t) || !Number.isFinite(xCursor)) {
+      return;
+    }
+
+    let bestXDist = Infinity;
+    const candidates: Array<{ si: number; didx: number; xVal: number }> = [];
+
+    for (let si = 0; si < xySeries.length; si++) {
+      const uPlotIdx = si + 1;
+      if (u.series[uPlotIdx]?.show === false) {
+        continue;
+      }
+      const data = (u.data as unknown as [null, ...SeriesDataTuple[]])[uPlotIdx];
+      if (!data?.[0]?.length || !data[1]?.length) {
+        continue;
+      }
+      const didx = nearestTimeIdx(data[1], t);
+      const xVal = data[0][didx];
+      if (xVal == null || Number.isNaN(xVal)) {
+        continue;
+      }
+      candidates.push({ si, didx, xVal });
+      const dx = Math.abs(xVal - xCursor);
+      if (dx < bestXDist) {
+        bestXDist = dx;
+        hoverActive = si;
+      }
+    }
+
+    if (candidates.length === 0) {
+      return;
+    }
+    // Single: série mais próxima em X (métrica), como Time series single.
+    const active = candidates.find((c) => c.si === hoverActive) ?? candidates[0];
+    hoverActive = active.si;
+    hoverIdxs[active.si] = active.didx;
+  };
 
   // Cria o desenhador de bolhas
   let drawBubbles = drawBubblesFactory(
@@ -301,95 +393,221 @@ export const prepConfig = (
   );
 
   const builder = new UPlotConfigBuilder();
-  builder.setMode(2); 
+  builder.setMode(2);
 
-  // Configuração do Cursor (reaproveitada, mas com 'dataIdx' otimizado)
+  // Como no Time series: seleção não faz zoom local (setScale); atualiza o time picker.
+  // Tempo está no eixo vertical → arraste em Y (faixa horizontal), não em X.
+  // Shared tooltip/crosshair: sync uPlot no eixo de tempo (Y) + EventBus para Time series.
   builder.setCursor({
-    drag: { setScale: true }, 
-    sync: { key: 'xy-cursor' },
-    
-    // 'dataIdx' usa o Quadtree para "hit detection"
-    dataIdx: (u, seriesIdx) => {
-      const pxRatio = uPlot.pxRatio;
-      let cursorBBoxX = u.cursor.left! * pxRatio;
-      let cursorBBoxY = u.cursor.top! * pxRatio;
-      let cx = cursorBBoxX + u.bbox.left;
-      let cy = cursorBBoxY + u.bbox.top;
-
-      // MODIFICAÇÃO: Usa o cache (lastCx/lastCy) para não re-buscar
-      // o Quadtree se o cursor não tiver mudado de pixel.
-      if (cx !== lastCx || cy !== lastCy) {
-        lastCx = cx;
-        lastCy = cy;
-        hRect = null;
-        let dist = Infinity;
-
-        qt.get(cx, cy, 1, 1, (o) => {
-          if (pointWithin(cx, cy, o.x, o.y, o.x + o.w, o.y + o.h)) {
-            let ocx = o.x + o.w / 2;
-            let ocy = o.y + o.h / 2;
-            let dx = ocx - cx;
-            let dy = ocy - cy;
-            let d = Math.sqrt(dx ** 2 + dy ** 2);
-
-            if (d <= dist) {
-              dist = d;
-              hRect = o;
-            }
-          }
-        });
-      }
-      return (hRect && seriesIdx === hRect.sidx && hRect.didx != null) ? hRect.didx : null;
+    drag: {
+      setScale: false,
+      x: !timeScaleKey,
+      y: Boolean(timeScaleKey),
     },
-    focus: { prox: 30 },
+    sync: syncEnabled && timeScaleKey
+      ? {
+          key: sync!.eventsScope,
+          // Tempo no Y — VTS↔VTS. VTS↔TS usa EventBus (eixo diferente).
+          scales: [null as unknown as string, timeScaleKey],
+        }
+      : {
+          key: null as unknown as string,
+          filters: {
+            pub: () => false,
+            sub: () => false,
+          },
+        },
+    // Snap pelo tempo vertical — tooltip em qualquer X da faixa (como Time series).
+    dataIdx: (u, seriesIdx) => {
+      if (u.cursor.left == null || u.cursor.top == null) {
+        return null;
+      }
+      if (u.cursor.left !== lastCursorLeft || u.cursor.top !== lastCursorTop) {
+        lastCursorLeft = u.cursor.left;
+        lastCursorTop = u.cursor.top;
+        recomputeHover(u);
+      }
+      const si = seriesIdx - 1;
+      return si >= 0 ? hoverIdxs[si] ?? null : null;
+    },
+    focus: { prox: 1e3 },
+    bind: {
+      dblclick: (u) => () => {
+        if (!onChangeTimeRange || !timeScaleKey) {
+          return null;
+        }
+        const scale = u.scales[timeScaleKey];
+        if (scale?.min == null || scale?.max == null) {
+          return null;
+        }
+        const pad = (scale.max - scale.min) / 2;
+        onChangeTimeRange({ from: scale.min - pad, to: scale.max + pad });
+        return null;
+      },
+    },
   });
 
   // --- Hooks do Ciclo de Vida do uPlot ---
 
-  // MODIFICAÇÃO: 'setCursor' foi simplificado e chama o callback 'onTooltip'
-  // para enviar dados ao React, em vez de gerenciar um 'debounce' interno.
+  // Arraste no eixo de tempo → atualiza o time picker do dashboard (como Time series).
+  if (onChangeTimeRange && timeScaleKey) {
+    builder.addHook('setSelect', (u) => {
+      if (u.select.height >= MIN_TIME_ZOOM_DIST) {
+        const tTop = u.posToVal(u.select.top, timeScaleKey);
+        const tBottom = u.posToVal(u.select.top + u.select.height, timeScaleKey);
+        const from = Math.min(tTop, tBottom);
+        const to = Math.max(tTop, tBottom);
+        if (Number.isFinite(from) && Number.isFinite(to) && from !== to) {
+          onChangeTimeRange({ from, to });
+        }
+      }
+      u.setSelect({ left: 0, width: 0, top: 0, height: 0 }, false);
+    });
+  }
+
   builder.addHook('setCursor', (u) => {
-    if (!hRect || u.cursor.left == null || u.cursor.top == null) {
+    // cursor.event == null → veio de sync (uPlot ou EventBus), não do mouse local.
+    const viaSync = u.cursor.event == null;
+    const showSyncedTooltip = viaSync && syncMode === DashboardCursorSync.Tooltip && syncReady;
+    const active = pointerOverPlot || (viaSync && syncEnabled && syncReady);
+
+    if (!active || u.cursor.left == null || u.cursor.top == null || u.cursor.left < 0 || u.cursor.top < 0) {
       onTooltip(null);
       return;
     }
-    const sidx = hRect.sidx!;
-    const didx = hRect.didx!;
-    const series = xySeries[sidx - 1];
-    type SeriesDataTuple = [number[], number[], number[], string[]];
+
+    recomputeHover(u);
+
+    if (hoverActive < 0) {
+      onTooltip(null);
+      return;
+    }
+
+    const sidx = hoverActive + 1;
+    const didx = hoverIdxs[hoverActive];
+    const series = xySeries[hoverActive];
     const data = (u.data as unknown as [null, ...SeriesDataTuple[]])[sidx];
-    
-    if (!data) {
+    if (!series || !data || didx == null) {
       onTooltip(null);
       return;
     }
+
     const xVal = data[0][didx];
     const yVal = data[1][didx];
-    const xField = series.x.field;
-    const yField = series.y.field;
-    // O override de Decimals fica em field.config. O display() lê esse valor.
-    const xDisp = xField.display ? xField.display(xVal) : { text: String(xVal) };
-    const yDisp = yField.display ? yField.display(yVal) : { text: String(yVal) };
 
-    const tooltipData = {
+    // Publica tempo para painéis Time series (EventBusPlugin escuta eventos sem tag uplot).
+    if (pointerOverPlot && !viaSync && syncEnabled && sync?.eventBus && Number.isFinite(yVal)) {
+      sync.eventBus.publish(
+        new DataHoverEvent({
+          point: { time: yVal },
+        })
+      );
+    }
+
+    // Shared crosshair: só crosshair; Shared tooltip: também a caixa.
+    if (!pointerOverPlot && !showSyncedTooltip) {
+      onTooltip(null);
+      return;
+    }
+
+    const xDisp = series.x.field.display ? series.x.field.display(xVal) : { text: String(xVal) };
+    const yDisp = series.y.field.display ? series.y.field.display(yVal) : { text: String(yVal) };
+
+    const evt = u.cursor.event as MouseEvent | undefined;
+    const overRect = u.over.getBoundingClientRect();
+    const xPos = evt && Number.isFinite(evt.clientX) ? evt.clientX : overRect.left + (u.cursor.left ?? 0);
+    const yPos = evt && Number.isFinite(evt.clientY) ? evt.clientY : overRect.top + (u.cursor.top ?? 0);
+
+    onTooltip({
       seriesName: series.name,
       xValue: formattedValueToString(xDisp),
       yValue: formattedValueToString(yDisp),
-      xPos: u.cursor.left,
-      yPos: u.cursor.top,
-    };
-    onTooltip(tooltipData); // Envia dados para o estado do React
+      color: series.color.fixed ?? FALLBACK_COLOR,
+      xPos,
+      yPos,
+    });
   });
 
-  // MODIFICAÇÃO: 'init' chama o callback 'onChartInstance'
-  // para passar a instância do uPlot ao React (para a legenda).
   builder.addHook('init', (u, r) => {
-    onChartInstance(u); // Envia instância para o estado do React
+    onChartInstance(u);
     u.over.style.overflow = 'hidden';
     qt = new Quadtree(0, 0, u.width, u.height);
+    syncReady = false;
+    pointerOverPlot = false;
+    onTooltip(null);
+    // Evita cursor residual do boot com Shared tooltip.
+    u.setCursor({ left: -10, top: -10 }, false);
+    const readyTimer = window.setTimeout(() => {
+      syncReady = true;
+    }, 400);
+
+    const onMove = () => {
+      pointerOverPlot = true;
+    };
+    const onLeave = () => {
+      pointerOverPlot = false;
+      hoverActive = -1;
+      hoverIdxs = xySeries.map(() => null);
+      lastCursorLeft = -1;
+      lastCursorTop = -1;
+      onTooltip(null);
+      if (syncEnabled && sync?.eventBus) {
+        sync.eventBus.publish(new DataHoverClearEvent());
+      }
+    };
+    u.over.addEventListener('mousemove', onMove, true);
+    u.over.addEventListener('mouseleave', onLeave);
+
+    const unsubs: Array<{ unsubscribe: () => void }> = [];
+    if (syncEnabled && sync?.eventBus && timeScaleKey) {
+      unsubs.push(
+        sync.eventBus.getStream(DataHoverEvent).subscribe({
+          next: (evt) => {
+            if (evt.origin === sync.eventBus || !syncReady) {
+              return;
+            }
+            const time = evt.payload?.point?.time;
+            if (time == null || !Number.isFinite(time)) {
+              return;
+            }
+            const top = u.valToPos(time, timeScaleKey);
+            if (!Number.isFinite(top)) {
+              return;
+            }
+            // Alinha no meio do plot em X; o snap escolhe a série pelo tempo.
+            const left = u.rect.width / 2;
+            u.setCursor({ left, top });
+          },
+        })
+      );
+      unsubs.push(
+        sync.eventBus.getStream(DataHoverClearEvent).subscribe({
+          next: (evt) => {
+            if (evt.origin === sync.eventBus) {
+              return;
+            }
+            pointerOverPlot = false;
+            onTooltip(null);
+            u.setCursor({ left: -10, top: -10 });
+          },
+        })
+      );
+    }
+
+    (u as any).__vtsTooltipCleanup = () => {
+      window.clearTimeout(readyTimer);
+      syncReady = false;
+      u.over.removeEventListener('mousemove', onMove, true);
+      u.over.removeEventListener('mouseleave', onLeave);
+      unsubs.forEach((s) => s.unsubscribe());
+    };
   });
 
   builder.addHook('destroy', (u) => {
+    pointerOverPlot = false;
+    syncReady = false;
+    onTooltip(null);
+    (u as any).__vtsTooltipCleanup?.();
     onChartInstance(null);
   });
 
@@ -467,24 +685,31 @@ export const prepConfig = (
     let yScaleDistr = yCustomConfig?.scaleDistribution;
 
     // A 'scaleKey' é baseada na 'unit', permitindo múltiplos eixos Y.
-    let yScaleKey = yFieldConfig.unit ?? 'y'; 
+    let yScaleKey = yFieldConfig.unit ?? 'y';
+
+    // Eixo de tempo vertical: min/max do time picker do dashboard (não auto-fit nos pontos).
+    const timeMin = yIsTime && timeRange ? timeRange.from.valueOf() : undefined;
+    const timeMax = yIsTime && timeRange ? timeRange.to.valueOf() : undefined;
     
     builder.addScale({
       scaleKey: yScaleKey,
       isTime: yIsTime,
-      auto: true,
+      auto: !(yIsTime && timeRange),
       orientation: ScaleOrientation.Vertical,
       direction: ScaleDirection.Up,
       distribution: yScaleDistr?.type,
       log: yScaleDistr?.log,
       linearThreshold: yScaleDistr?.linearThreshold,
-      min: yFieldConfig.min,
-      max: yFieldConfig.max, 
+      min: yIsTime ? timeMin : yFieldConfig.min,
+      max: yIsTime ? timeMax : yFieldConfig.max,
       softMin: yCustomConfig?.axisSoftMin,
       softMax: yCustomConfig?.axisSoftMax,
       centeredZero: yCustomConfig?.axisCenteredZero,
       decimals: yFieldConfig.decimals,
-      range: yIsTime ? (u, min, max) => [min, max] : undefined,
+      range:
+        yIsTime && timeRange
+          ? () => [timeRange.from.valueOf(), timeRange.to.valueOf()]
+          : undefined,
     });
     
     // O label do Eixo Y é lido do campo Y

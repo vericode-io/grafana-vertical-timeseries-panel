@@ -147,6 +147,7 @@ export interface TooltipData {
   seriesName: string;
   xValue: string;
   yValue: string;
-  xPos: number; // Posição X (esquerda) vinda do uPlot
-  yPos: number; // Posição Y (topo) vinda do uPlot
+  color?: string;
+  xPos: number;
+  yPos: number;
 }

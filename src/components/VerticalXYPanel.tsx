@@ -7,9 +7,10 @@ import {
   FALLBACK_COLOR,
   FieldColorModeId,
   GrafanaTheme2,
+  DashboardCursorSync,
 } from '@grafana/data';
 import { VisibilityMode } from '@grafana/schema';
-import { UPlotChart, useTheme2 } from '@grafana/ui';
+import { UPlotChart, usePanelContext, useTheme2 } from '@grafana/ui';
 import {
   Options,
   FieldConfig as PanelFieldConfig,
@@ -124,9 +125,18 @@ const mapFieldsToXYSeries = (
 
 // --- Componente Principal (O "Cérebro" do Plugin) ---
 
-export const VerticalXYPanel: React.FC<Props> = ({ options, data, width, height }) => {
+export const VerticalXYPanel: React.FC<Props> = ({
+  options,
+  data,
+  width,
+  height,
+  timeRange,
+  onChangeTimeRange,
+}) => {
   const theme = useTheme2();
-  
+  const { eventBus, eventsScope, sync } = usePanelContext();
+  const syncMode = sync?.() ?? DashboardCursorSync.Off;
+
   // ADIÇÃO: 'Ref' para manter a instância do uPlot (necessária para a legenda).
   const uPlotInstance = useRef<uPlot | null>(null);
   // ADIÇÃO: Estado para controlar quais séries estão ocultas pela legenda.
@@ -242,8 +252,12 @@ export const VerticalXYPanel: React.FC<Props> = ({ options, data, width, height 
       return { builder: null, data: [] };
     }
 
-    return prepConfig(xySeries, theme, onChartInstance, setTooltip);
-  }, [xySeries, theme, onChartInstance, setTooltip]);
+    return prepConfig(xySeries, theme, onChartInstance, setTooltip, timeRange, onChangeTimeRange, {
+      mode: syncMode,
+      eventsScope: eventsScope ?? 'global',
+      eventBus,
+    });
+  }, [xySeries, theme, onChartInstance, setTooltip, timeRange, onChangeTimeRange, syncMode, eventsScope, eventBus]);
 
   /**
    * ADIÇÃO:
